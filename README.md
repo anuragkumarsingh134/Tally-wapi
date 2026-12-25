@@ -1,162 +1,125 @@
+<div align="center">
+
 # Tally-WAPI Bridge
 
-A standalone **Node.js + Express** bridge that connects **Tally ERP** to the **WhatsApp API (`sendmypdf.in`)** with a priority delivery queue, image rate-code stamping, catalog separator handling, and a real-time dark-mode operations dashboard.
+**Minimal, standalone Node.js bridge connecting Tally ERP to WhatsApp (`sendmypdf.in`).**
+
+![Node.js](https://img.shields.io/badge/Node.js-18%2B-18181b?style=flat-square&logo=node.js&logoColor=10b981)
+![Express](https://img.shields.io/badge/Express-4.x-18181b?style=flat-square&logo=express&logoColor=fafafa)
+![Gateway](https://img.shields.io/badge/Gateway-sendmypdf.in-18181b?style=flat-square&labelColor=09090b&color=38bdf8)
+![Port](https://img.shields.io/badge/Port-5556-18181b?style=flat-square&labelColor=09090b&color=a78bfa)
+
+[Quick Start](#quick-start) · [Endpoints](#api-reference) · [Examples](#examples) · [Dashboard](#dashboard) · [Troubleshooting](#troubleshooting)
+
+</div>
 
 ---
 
-## Features
+```text
+Tally ERP  ──►  Tally-WAPI Bridge (:5556)  ──►  sendmypdf.in  ──►  WhatsApp
+                  ├── P1: PDF   (send-file)
+                  ├── P2: Text  (send-text)
+                  └── P3: Photo (send-image + optional stamp & !!! separator)
+```
 
-- **Priority Queue Engine**
-  - **Priority 1 (`PDF`):** Invoices & PDF documents routed to `/api/messages/send-file`.
-  - **Priority 2 (`Text`):** Text messages & review reminders routed to `/api/messages/send-text`.
-  - **Priority 3 (`Photo`):** Product images (`.jpg`, `.jpeg`, `.png`, `.webp`) routed to `/api/messages/send-image`.
-- **Automatic Rate-Code Stamping** (`jimp`)
-  - Burns text banners onto images and optionally encodes `Rs.<digits>` first digits using the rate map (`1→A`, `2→B`, ..., `0→J`).
-- **Catalog Separator (`!!!`)**
-  - Automatically sends `"!!!"` after more than 4 consecutive photos for the same item, and as a safety break after 50 consecutive photos.
-- **Resilient Delivery**
-  - Automatic retries (up to 3 attempts per task), 15s request timeout, and persistent delivery history (`whatsapp_history.json`, latest 500 records).
-- **Modern Operations Dashboard** (`/dashboard`)
-  - Full-display dark-mode UI with fixed header & KPI cards (`Queue Status`, `Pending Queue`, `Delivered`, `Failed`, `Success Rate`).
-  - Stacked **Live Activity Feed** (SSE `/api/stream` with auto-reconnect, filter pills, expandable raw logs) and **Delivery History** (search, status/type filters, pagination, expandable errors, CSV export, retry single/all failed).
-  - Built-in **Test Message** sender and in-page confirmation modals.
+## Highlights
+
+- **Priority Queue** — Invoices (PDF) go out first, text second, product photos third.
+- **Image Stamping** — Optional bottom text banner with rate-code encoding (`1→A` … `0→J`) via `jimp`.
+- **Catalog Separator** — Automatically sends `!!!` after `> 4` photos of the same item (safety break at `50`).
+- **Resilient Delivery** — Up to `3` automatic retries, `15s` timeout, and persistent history (`500` latest records).
+- **Real-Time Dashboard** — Full-viewport dark-mode UI with live SSE activity feed, filters, CSV export, and one-click retries.
 
 ---
 
-## Requirements
+## Quick Start
 
-- **Node.js** `18+` (uses built-in `fetch` and `AbortSignal.timeout`)
-- **npm** `9+`
-- Active WhatsApp device & API key from **[sendmypdf.in](https://sendmypdf.in)**
-- Public HTTPS server/URL serving PDFs and images (for `send-file` / `send-image`)
+> **Requires:** Node.js `18+`, a `sendmypdf.in` API key + connected device ID, and a public HTTPS URL serving your PDFs/photos.
 
----
-
-## Setup Guide
-
-### 1. Clone the repository
 ```bash
+# 1. Clone & install
 git clone https://github.com/anuragkumarsingh134/Tally-wapi.git
 cd Tally-wapi
-```
-
-### 2. Install dependencies
-```bash
 npm install
-```
 
-### 3. Configure environment variables
-Copy `.env.example` to `.env`:
-```powershell
-Copy-Item .env.example .env
-```
-*(Linux/macOS: `cp .env.example .env`)*
+# 2. Configure environment (copy .env.example → .env)
+cp .env.example .env          # PowerShell: Copy-Item .env.example .env
 
-Edit `.env` with your real credentials:
-```env
-PORT=5556
-WA_API_URL=https://sendmypdf.in/api/messages
-WA_API_KEY=your_sendmypdf_api_key
-WA_DEVICE_ID=your_connected_device_id
-PDF_BASE_URL=https://your-pdf-domain.com/
-PUBLIC_PDF_DIR=H:\HTTPSERVER\PDFS
-```
-
-> **Note:** Never commit `.env` to Git. It is already listed in `.gitignore`.
-
-### 4. Start the server
-```bash
+# 3. Start the bridge
 npm start
 ```
-You should see:
-```text
-Tally-WAPI Bridge running on port 5556
-```
 
-### 5. Open the Dashboard
-Visit:
-```text
-http://localhost:5556/dashboard
-```
+Open **`http://localhost:5556/dashboard`** once you see `Tally-WAPI Bridge running on port 5556`.
 
----
+### Environment Variables (`.env`)
 
-## Configuration Reference
-
-| Variable | Default | Description |
+| Key | Default | Description |
 | :--- | :--- | :--- |
-| `PORT` | `5556` | Local HTTP port for the bridge and dashboard. |
-| `WA_API_URL` | `https://sendmypdf.in/api/messages` | Base WhatsApp gateway URL. |
-| `WA_API_KEY` | *(required)* | API key from your `sendmypdf.in` account. |
-| `WA_DEVICE_ID` | *(required)* | Connected WhatsApp device ID. |
-| `PDF_BASE_URL` | `https://pdf.infinivps.com/` | Public URL prefix used when only `fileName` or `localPath` is passed. |
-| `PUBLIC_PDF_DIR` | `./temp-pdf-photo` | Local folder where photos/stamped images are copied before sending. |
+| `PORT` | `5556` | Local HTTP port for the bridge and dashboard |
+| `WA_API_URL` | `https://sendmypdf.in/api/messages` | Upstream WhatsApp gateway base URL |
+| `WA_API_KEY` | *required* | Your `sendmypdf.in` API key |
+| `WA_DEVICE_ID` | *required* | Connected WhatsApp device ID |
+| `PDF_BASE_URL` | `https://pdf.infinivps.com/` | Public URL prefix for `fileName` / `localPath` |
+| `PUBLIC_PDF_DIR` | `./temp-pdf-photo` | Local folder mapped to your public HTTP server |
 
-You can override `deviceId`, `apiKey`, `apiUrl`, `pdfBaseUrl`, and `publicPdfDir` per request via query parameters or JSON body.
+> Never commit `.env` — it is already ignored by `.gitignore`.
 
 ---
 
-## API Endpoints
+## API Reference
 
-All messaging and copy endpoints accept both **`GET` (query parameters)** and **`POST` (JSON body)**.
+All messaging & copy routes accept both **`GET` (query string)** and **`POST` (JSON body)**.  
+10-digit phone numbers automatically get `91` prepended.
 
-### 1. Messaging & Queue Endpoints
+### Messaging & Queue
 
-| Endpoint & Aliases | Method | Required Parameters | Optional Parameters | Behavior |
-| :--- | :--- | :--- | :--- | :--- |
-| `/api/messages/send-file`<br>*(aliases: `/api/send-file`, `/send-file`, `/api/send-pdf-review`, `/send-pdf`)* | `GET` / `POST` | `number` *(or `mobile`/`phone`/`to`)*<br>`url` *(or `fileLink`/`fileUrl`/`link`/`pdfUrl`)* **or** `fileName` *(or `name`)* | `caption`, `item` *(or `itemId`/`itemName`/`catalog`/`catalogId`)*, `deviceId`, `apiKey`, `apiUrl`, `pdfBaseUrl` | PDF → **Priority 1** (`send-file`).<br>Image (`.jpg`/`.jpeg`/`.png`/`.webp`) → **Priority 3** (`send-image`). |
-| `/api/messages/send-text`<br>*(aliases: `/api/send-text`, `/send-text`)* | `GET` / `POST` | `number` *(or `mobile`/`phone`/`to`)*<br>`message` *(or `text`/`msg`/`body`)* | `type` *(`sales`/`review` uses default review message if `message` is empty)*, `deviceId`, `apiKey`, `apiUrl` | Text → **Priority 2** (`send-text`). |
-| `/queue`, `/queue-image` | `GET` / `POST` | `number`<br>+ `localPath` or `fileUrl`/`url` (or `message` for text) | `type`, `fileName`, `caption`, `stampText`, `useRateCode` (`Yes`), `item`, `publicBaseUrl`, `publicPdfDir`, `deviceId`, `apiKey`, `apiUrl`, `pdfBaseUrl`, `priority` | Auto-detects type (`stamp` / `text` / `pdf` / `file`). Copies `localPath` to `PUBLIC_PDF_DIR`. |
-| `/queue-stamp` | `GET` / `POST` | `number`, `localPath`, `stampText` | `fileName`, `useRateCode` (`Yes`), `item`, `publicBaseUrl`, `publicPdfDir`, `deviceId`, `apiKey`, `apiUrl` | Forces stamping mode, adds text banner, then queues as photo. |
-| `/queue-text` | `GET` / `POST` | `number`, `message` | `deviceId`, `apiKey`, `apiUrl` | Forces `type: 'text'` and queues at **Priority 2**. |
-
-> **Phone Normalization:** 10-digit numbers (e.g. `9876543210`) automatically get `91` prepended (`919876543210`).
-
-### 2. Local File Copy & Stamping Endpoints
-
-| Endpoint | Method | Required Parameters | Optional Parameters | Behavior |
-| :--- | :--- | :--- | :--- | :--- |
-| `/copy` | `GET` / `POST` | `src`, `dest` | `stampText`, `useRateCode` (`Yes`) | Copies file locally (or queues background stamping if `stampText` is provided). |
-| `/api/stamp-and-copy` | `GET` / `POST` | `src`, `dest`, `stampText` | `useRateCode` (`Yes`) | Forces background stamping and writes the output image to `dest`. |
-
-### 3. Dashboard, Monitoring & Control Endpoints
-
-| Endpoint | Method | Parameters | Description |
+| Endpoint | Required Params | Optional Params | Notes |
 | :--- | :--- | :--- | :--- |
-| `/` or `/dashboard` | `GET` | None | Serves the operations dashboard (`dashboard.html`). |
-| `/health` | `GET` | None | Returns `{ status, module, port, queue }`. |
-| `/api/status` | `GET` | None | Returns `{ queueLength, isProcessing, isPaused }`. |
-| `/api/history` | `GET` | None | Returns delivery history array (up to 500 records). |
-| `/api/stream` | `GET` | None | Server-Sent Events (SSE) live log stream. |
-| `/api/control/:command` | `POST` | `:command` = `pause` \| `resume` \| `clear` \| `clear-history` | Controls the queue or wipes history. |
-| `/api/retry/:id` | `POST` | `:id` = history record ID | Re-queues a failed message by ID. |
+| **`/api/messages/send-file`**<br><sub>`/api/send-file` · `/send-file` · `/send-pdf` · `/api/send-pdf-review`</sub> | `number`<br>`url` *(or `fileName`)* | `caption`, `item`, `deviceId`, `apiKey`, `apiUrl`, `pdfBaseUrl` | PDF → **P1** (`send-file`)<br>Image → **P3** (`send-image`) |
+| **`/api/messages/send-text`**<br><sub>`/api/send-text` · `/send-text`</sub> | `number`<br>`message` | `type` *(`sales`/`review`)*, `deviceId`, `apiKey`, `apiUrl` | Text → **P2** (`send-text`) |
+| **`/queue`**, **`/queue-image`** | `number` + `localPath` *(or `url`/`message`)* | `fileName`, `caption`, `stampText`, `useRateCode`, `item`, `priority`, `type` | Auto-detects type; copies local file to `PUBLIC_PDF_DIR` |
+| **`/queue-stamp`** | `number`, `localPath`, `stampText` | `fileName`, `useRateCode` (`Yes`), `item`, `publicBaseUrl`, `publicPdfDir` | Stamps banner onto image, then queues as photo |
+| **`/queue-text`** | `number`, `message` | `deviceId`, `apiKey`, `apiUrl` | Forces text (**P2**) |
+
+### Local File Copy & Stamping
+
+| Endpoint | Required Params | Optional Params | Notes |
+| :--- | :--- | :--- | :--- |
+| **`/copy`** | `src`, `dest` | `stampText`, `useRateCode` (`Yes`) | Copies file, or queues background stamping if `stampText` is set |
+| **`/api/stamp-and-copy`** | `src`, `dest`, `stampText` | `useRateCode` (`Yes`) | Forces background stamping and writes to `dest` |
+
+### Dashboard & Control
+
+| Method & Route | Purpose |
+| :--- | :--- |
+| `GET /` · `GET /dashboard` | Operations dashboard UI |
+| `GET /health` | Health check (`{ status, module, port, queue }`) |
+| `GET /api/status` | Live queue state (`{ queueLength, isProcessing, isPaused }`) |
+| `GET /api/history` | Delivery history (latest 500 records) |
+| `GET /api/stream` | SSE real-time event stream |
+| `POST /api/control/:command` | `pause` · `resume` · `clear` · `clear-history` |
+| `POST /api/retry/:id` | Re-queue a failed message by history ID |
 
 ---
 
-## Quick Usage Examples
+## Examples
 
-### Send PDF (Priority 1)
 ```text
+# PDF (Priority 1)
 http://localhost:5556/api/messages/send-file?number=919876543210&url=https://your-pdf-domain.com/invoice.pdf&fileName=invoice.pdf
-```
 
-### Send Photo (Priority 3 — auto-routed to `send-image`)
-```text
+# Photo (Priority 3 — auto-routed to send-image)
 http://localhost:5556/api/messages/send-file?number=919876543210&url=https://your-pdf-domain.com/item.jpg&fileName=item.jpg
-```
 
-### Send Text (Priority 2)
-```text
+# Text (Priority 2)
 http://localhost:5556/api/messages/send-text?number=919876543210&message=Hello%20from%20Tally
-```
 
-### Send Local Photo with Rate-Code Stamp
-```text
+# Local photo with rate-code stamp
 http://localhost:5556/queue-stamp?number=919876543210&localPath=C:\Images\item.jpg&fileName=item.jpg&stampText=Rs.1250&useRateCode=Yes&item=ITEM001
 ```
 
-### POST JSON Example (`curl`)
 ```bash
+# POST JSON example
 curl -X POST http://localhost:5556/api/messages/send-text \
   -H "Content-Type: application/json" \
   -d '{"number":"919876543210","message":"Hello from Tally"}'
@@ -164,16 +127,29 @@ curl -X POST http://localhost:5556/api/messages/send-text \
 
 ---
 
-## Upstream Gateway (`sendmypdf.in`) Mapping
+## Dashboard
 
-| Task Priority | Local Trigger | Upstream Endpoint | Params Sent |
+Visit `http://localhost:5556/dashboard` for a full-display, internally scrolling operations console:
+
+- **KPI Bar** — Queue status (`IDLE` / `PROCESSING` / `PAUSED`), pending count, delivered, failed (click to filter), and success rate.
+- **Live Activity Feed** — Color-coded SSE cards (`PDF`, `TEXT`, `PHOTO`, `STAMP`, `COPY`, `SUCCESS`, `ERROR`, `SEPARATOR`) with filters, auto-scroll toggle, and expandable raw logs.
+- **Delivery History** — Search, status/type pills, pagination, expandable errors, CSV export, single & bulk retry, and one-click phone/error copy.
+- **Built-in Test Sender** — Send a quick test text without leaving the dashboard.
+
+---
+
+<details>
+<summary><strong>Upstream Gateway Mapping & Error Codes</strong></summary>
+
+<br>
+
+| Priority | Local Trigger | `sendmypdf.in` Endpoint | Sent Params |
 | :--- | :--- | :--- | :--- |
 | **1 — PDF** | `.pdf` file / URL | `GET /api/messages/send-file` | `deviceId`, `apiKey`, `number`, `url`, `fileName` |
 | **2 — Text** | Text message | `GET /api/messages/send-text` | `deviceId`, `apiKey`, `number`, `message` |
 | **3 — Photo** | `.jpg`, `.jpeg`, `.png`, `.webp` | `GET /api/messages/send-image` | `deviceId`, `apiKey`, `number`, `url`, *(optional)* `caption` |
 
-### Common Upstream Error Codes
-| Status | Meaning |
+| HTTP Status | Meaning |
 | :--- | :--- |
 | `400` | Invalid or missing input parameters |
 | `401` | Invalid API key or expired JWT token |
@@ -182,31 +158,38 @@ curl -X POST http://localhost:5556/api/messages/send-text \
 | `429` | Rate limit exceeded (60 req/min) |
 | `500` | Internal server error |
 
----
+</details>
 
-## Troubleshooting
+<details>
+<summary><strong>Project Structure</strong></summary>
 
-- **`Invalid API key` after editing `.env`:** Restart the Node server (`Ctrl + C`, then `npm start`). Environment variables are loaded once at startup.
-- **`Invalid content type: "image/jpeg". Only PDF files are supported.`:** Make sure you're running the latest `server.js` (which routes `.jpg`/`.jpeg`/`.png`/`.webp` to `send-image` instead of `send-file`).
-- **Space in file names/URLs:** URL-encode spaces as `%20` when calling via `GET` query string.
-- **Health check:** Open `http://localhost:5556/health` to confirm the server is running and inspect current queue length.
-
----
-
-## Project Structure
+<br>
 
 ```text
 Tally-wapi/
 ├── server.js          # Express server, priority queue, stamping engine, SSE stream
 ├── dashboard.html     # Self-contained dark-mode operations dashboard
 ├── package.json       # Dependencies & start script
-├── .env.example       # Environment variable template (safe to commit)
+├── .env.example       # Environment variable template
 ├── .gitignore         # Excludes .env, node_modules, runtime history & logs
-└── README.md          # Setup guide & API documentation
+└── README.md          # Documentation
 ```
+
+</details>
 
 ---
 
-## License
+## Troubleshooting
 
-Private / Internal Use.
+| Issue | Fix |
+| :--- | :--- |
+| `Invalid API key` after editing `.env` | Restart Node (`Ctrl + C`, then `npm start`). `.env` is read once at startup. |
+| `Invalid content type: "image/jpeg"` | Ensure you are running the latest `server.js` (images route to `send-image`). |
+| Spaces in file names / URLs | URL-encode spaces as `%20` when calling via `GET`. |
+| Verify server is alive | Check `http://localhost:5556/health`. |
+
+---
+
+<div align="center">
+<sub>Built for fast, reliable Tally ERP → WhatsApp delivery · Private / Internal Use</sub>
+</div>
