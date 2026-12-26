@@ -35,14 +35,20 @@ const MIN_DELAY = 1000;
 const MAX_DELAY = 2000;
 const ERROR_DELAY = 5000;
 const MAX_RETRIES = 3;
-const CATALOG_THRESHOLD = 4;
-const PHOTO_BATCH_LIMIT = 50;
+const CATALOG_THRESHOLD = Number(process.env.CATALOG_THRESHOLD) || 4;
+const PHOTO_BATCH_LIMIT = Number(process.env.PHOTO_BATCH_LIMIT) || 50;
+const BATCH_COLLECT_MS = Number(process.env.BATCH_COLLECT_MS) || 3500;
+const SEPARATOR_TEXT = String(process.env.SEPARATOR_TEXT || '!!!');
+const SEPARATE_ALL_MULTI = String(process.env.SEPARATE_ALL_MULTI ?? 'true').toLowerCase() !== 'false';
+const DEDUPE_TTL_MS = Number(process.env.DEDUPE_TTL_MS) || 20000;
 const FETCH_TIMEOUT_MS = 15000;
 const DEFAULT_REVIEW = 'Dear Customer, thank you for your purchase! We value your feedback. Please take a moment to rate our service.';
 const RATE_MAP = { '1': 'A', '2': 'B', '3': 'C', '4': 'D', '5': 'E', '6': 'F', '7': 'G', '8': 'H', '9': 'I', '0': 'J' };
 
 let imageQueue = [];
 let localCopyQueue = [];
+const stagingBuffer = new Map(); // number -> { tasks: [], timer: Timeout|null, startedAt: number }
+const recentPhotoKeys = new Map(); // dedupeKey -> expiresAtMs
 let isProcessing = false;
 let isCopying = false;
 let isPaused = false;
@@ -113,12 +119,52 @@ function updateHistory(id, status, errorMsg = '') {
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
 function normalizePhone(params) {
-    const raw = String(
-        params.number || params.mobile || params.phone || params.to ||
-        params.mobileNumber || params.mobile_number || params.phoneNumber || params.phone_number || ''
-    ).trim();
+    const raw = typeof params === 'string'
+        ? params.trim()
+        : String(
+            params.number || params.mobile || params.phone || params.to ||
+            params.mobileNumber || params.mobile_number || params.phoneNumber || params.phone_number || ''
+        ).trim();
+
+    if (!raw) return '';
+    // Preserve WhatsApp group / user JIDs verbatim
+    if (/@(g\.us|s\.whatsapp\.net|lid)$/i.test(raw)) return raw;
+
     const digits = raw.replace(/\D/g, '');
-    return digits.length === 10 ? `91${digits}` : digits;
+    if (digits.length === 10) return `91${digits}`;
+    if (digits.length === 14 && digits.startsWith('9191')) return digits.slice(2);
+    return digits;
+}
+
+function getStagedCount() {
+    let total = 0;
+    for (const entry of stagingBuffer.values()) total += entry.tasks.length;
+    return total;
+}
+
+function makePhotoDedupeKey(task) {
+    return [
+        String(task.number || '').trim(),
+        String(task.localPath || '').trim(),
+        String(task.fileUrl || task.url || '').trim(),
+        String(task.fileName || '').trim(),
+        String(task.stampText || '').trim(),
+        String(task.item || '').trim(),
+    ].join('|');
+}
+
+function isDuplicatePhoto(task) {
+    const now = Date.now();
+    if (recentPhotoKeys.size > 500) {
+        for (const [k, exp] of recentPhotoKeys.entries()) {
+            if (exp <= now) recentPhotoKeys.delete(k);
+        }
+    }
+    const key = makePhotoDedupeKey(task);
+    const exp = recentPhotoKeys.get(key);
+    if (exp && exp > now) return true;
+    recentPhotoKeys.set(key, now + DEDUPE_TTL_MS);
+    return false;
 }
 
 function applyRateCode(text) {
@@ -127,6 +173,7 @@ function applyRateCode(text) {
 }
 
 function getTaskPriority(task) {
+    if (task.type === 'separator') return 3;
     if (task.priority) return task.priority;
     const fn = String(task.fileName || '').toLowerCase();
     const url = String(task.fileUrl || task.url || '').toLowerCase();
@@ -274,11 +321,144 @@ async function handleCopy(req, res, forceMode) {
     }
 }
 
+// ── STAGING BUFFER & RESHUFFLE ENGINE (Priority 3 Photos) ──
+function stagePhotoTask(task, fromLabel) {
+    const number = normalizePhone(task);
+    const normalizedTask = { ...task, number };
+
+    if (isDuplicatePhoto(normalizedTask)) {
+        serverLog(`[DEDUPE] Ignored duplicate photo (${normalizedTask.fileName || normalizedTask.localPath || 'photo'}) for ${number}`);
+        return { duplicate: true, number };
+    }
+
+    const historyId = Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+    const fullTask = { ...normalizedTask, id: historyId, historyId, priority: 3, retryCount: 0, createdAt: Date.now() };
+
+    messageHistory.unshift({
+        id: historyId,
+        time: new Date().toLocaleString(),
+        to: fullTask.number,
+        from: fullTask.deviceId || fromLabel || 'Unknown',
+        file: fullTask.fileName || 'Photo',
+        status: 'Queued',
+        error: '',
+        taskData: fullTask,
+    });
+    saveHistory();
+
+    let entry = stagingBuffer.get(number);
+    if (!entry) {
+        entry = { tasks: [], timer: null, startedAt: Date.now() };
+        stagingBuffer.set(number, entry);
+    }
+    entry.tasks.push(fullTask);
+
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.timer = setTimeout(() => flushStagedBatch(number), BATCH_COLLECT_MS);
+
+    serverLog(`[STAGING] Buffered photo (${fullTask.fileName || 'photo'}) for ${number} — ${entry.tasks.length} staged (flush in ${BATCH_COLLECT_MS}ms)`);
+    return {
+        duplicate: false,
+        fullTask,
+        number,
+        stagedCount: entry.tasks.length,
+        flushInMs: BATCH_COLLECT_MS,
+        priorityName: 'Photo (Priority 3)',
+    };
+}
+
+function flushStagedBatch(number) {
+    const key = normalizePhone(number);
+    const entry = stagingBuffer.get(key);
+    if (!entry) return { number: key, flushed: 0, multiGroups: 0, singleGroups: 0, separators: 0 };
+
+    if (entry.timer) {
+        clearTimeout(entry.timer);
+        entry.timer = null;
+    }
+    stagingBuffer.delete(key);
+
+    if (!entry.tasks.length) return { number: key, flushed: 0, multiGroups: 0, singleGroups: 0, separators: 0 };
+
+    // Group by itemKey preserving arrival order
+    const groupMap = new Map();
+    for (const t of entry.tasks) {
+        const itemKey = getTaskItemKey(t);
+        if (!groupMap.has(itemKey)) groupMap.set(itemKey, { key: itemKey, tasks: [] });
+        groupMap.get(itemKey).tasks.push(t);
+    }
+
+    const multiGroups = [];
+    const singleGroups = [];
+    for (const g of groupMap.values()) {
+        if (g.tasks.length > 1) multiGroups.push(g);
+        else singleGroups.push(g);
+    }
+
+    // Multi-photo groups sorted largest-first (stable sort preserves arrival order for ties)
+    multiGroups.sort((a, b) => b.tasks.length - a.tasks.length);
+
+    const ordered = [];
+    let separators = 0;
+
+    for (const g of multiGroups) {
+        for (const t of g.tasks) {
+            ordered.push({ ...t, _staged: true });
+        }
+        const needsSep = SEPARATE_ALL_MULTI
+            ? g.tasks.length > 1
+            : g.tasks.length > CATALOG_THRESHOLD;
+        if (needsSep) {
+            const sample = g.tasks[0];
+            ordered.push({
+                id: `sep_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+                type: 'separator',
+                priority: 3, // Stay strictly in-line with photo groups (never jump with P2 text)
+                number: key,
+                message: SEPARATOR_TEXT,
+                deviceId: sample.deviceId,
+                apiKey: sample.apiKey,
+                apiUrl: sample.apiUrl,
+                itemKey: g.key,
+                _staged: true,
+                retryCount: 0,
+                createdAt: Date.now(),
+            });
+            separators++;
+        }
+    }
+
+    // All single-photo items grouped together at the end (no separator between them)
+    for (const g of singleGroups) {
+        for (const t of g.tasks) {
+            ordered.push({ ...t, _staged: true });
+        }
+    }
+
+    imageQueue.push(...ordered);
+    serverLog(`[STAGING FLUSH] ${key}: ${entry.tasks.length} photo(s) reshuffled → ${multiGroups.length} multi-group(s), ${singleGroups.length} single(s), ${separators} separator(s) ("${SEPARATOR_TEXT}")`);
+
+    if (!isProcessing && !isPaused) processQueue();
+    return { number: key, flushed: entry.tasks.length, multiGroups: multiGroups.length, singleGroups: singleGroups.length, separators };
+}
+
+function flushAllStaged() {
+    const results = [];
+    let flushed = 0;
+    for (const num of Array.from(stagingBuffer.keys())) {
+        const r = flushStagedBatch(num);
+        results.push(r);
+        flushed += r.flushed;
+    }
+    return { flushed, results };
+}
+
 // ── UNIFIED ENQUEUE & ROUTE HANDLERS ──
 function enqueueTask(task, fromLabel) {
+    const number = normalizePhone(task);
     const historyId = Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
     const priority = getTaskPriority(task);
-    const fullTask = { ...task, id: historyId, historyId, priority, retryCount: 0, createdAt: Date.now() };
+    const fullTask = { ...task, number, id: historyId, historyId, priority, retryCount: 0, createdAt: Date.now() };
 
     imageQueue.push(fullTask);
     messageHistory.unshift({
@@ -307,7 +487,29 @@ function handleQueueMessage(req, res, forceType) {
         else type = String(params.fileName || '').toLowerCase().endsWith('.pdf') ? 'pdf' : 'file';
     }
     const item = String(params.item || params.itemId || params.itemName || params.catalog || params.catalogId || '').trim();
-    const { priorityName, queuePosition } = enqueueTask({ ...params, item, type }, 'Unknown');
+    const taskInput = { ...params, item, type };
+    const pri = getTaskPriority(taskInput);
+
+    if (pri === 3) {
+        const number = normalizePhone(params);
+        if (!number) {
+            serverLog('[PHOTO ERROR] Missing recipient phone number parameter (number/mobile/phone)', 'error');
+            return res.status(400).json({ success: false, status: 'failed', error: 'Missing recipient phone number parameter (number/mobile/phone)' });
+        }
+        const staged = stagePhotoTask(taskInput, 'Unknown');
+        if (staged.duplicate) {
+            return res.status(200).json({ status: 'Duplicate ignored', number: staged.number });
+        }
+        return res.json({
+            status: 'Staged',
+            priority: staged.priorityName,
+            number: staged.number,
+            stagedCount: staged.stagedCount,
+            flushInMs: staged.flushInMs,
+        });
+    }
+
+    const { priorityName, queuePosition } = enqueueTask(taskInput, 'Unknown');
     res.json({ status: 'Queued', priority: priorityName, queuePosition });
 }
 
@@ -424,8 +626,9 @@ async function processQueue() {
 
             const currentNumber = String(task.number).trim();
             const pri = getTaskPriority(task);
-            const isPhoto = pri === 3;
-            const label = pri === 1 ? 'PDF' : (pri === 2 ? 'TEXT' : 'PHOTO');
+            const isSeparator = task.type === 'separator';
+            const isPhoto = pri === 3 && !isSeparator;
+            const label = isSeparator ? 'SEPARATOR' : (pri === 1 ? 'PDF' : (pri === 2 ? 'TEXT' : 'PHOTO'));
 
             if (lastSentNumber !== currentNumber) {
                 lastSentNumber = currentNumber;
@@ -440,7 +643,22 @@ async function processQueue() {
                     throw new Error('Missing apiKey or deviceId. Set WA_API_KEY and WA_DEVICE_ID in .env or pass in request.');
                 }
 
-                if (pri === 2) {
+                if (isSeparator) {
+                    const sepText = task.message || SEPARATOR_TEXT;
+                    serverLog(`[SEPARATOR] Sending "${sepText}" to ${currentNumber} after item "${task.itemKey || 'group'}"...`);
+                    await sendGateway(cfg.apiUrl, 'send-text', {
+                        deviceId: cfg.deviceId,
+                        apiKey: cfg.apiKey,
+                        number: currentNumber,
+                        message: sepText,
+                    });
+                    serverLog(`[SUCCESS] Separator "${sepText}" delivered to ${currentNumber}`);
+                    photoCounter = 0;
+                    currentItemKey = null;
+                    currentItemPhotoCount = 0;
+                    await sleep(2000);
+                    continue;
+                } else if (pri === 2) {
                     serverLog(`[PRIORITY 2: TEXT] Sending text to ${currentNumber} using Device ${cfg.deviceId}...`);
                     await sendGateway(cfg.apiUrl, 'send-text', {
                         deviceId: cfg.deviceId,
@@ -493,20 +711,21 @@ async function processQueue() {
                 serverLog(`[SUCCESS] Delivered ${label} to ${currentNumber}`);
                 updateHistory(task.historyId, 'Delivered');
 
-                // Catalog separator (> 4 photos)
-                if (isPhoto) {
+                // Catalog separator (> 4 photos) — only for non-staged (direct) photos;
+                // staged batches already have inline separator tasks inserted by flushStagedBatch().
+                if (isPhoto && !task._staged) {
                     const itemKey = getTaskItemKey(task);
                     if (currentItemKey === itemKey) currentItemPhotoCount++;
                     else { currentItemKey = itemKey; currentItemPhotoCount = 1; }
 
                     if (!hasMoreForItem(currentNumber, currentItemKey)) {
                         if (currentItemPhotoCount > CATALOG_THRESHOLD) {
-                            serverLog(`[CATALOG COMPLETED] Item "${currentItemKey}" had ${currentItemPhotoCount} photos (> ${CATALOG_THRESHOLD}). Sending separator "!!!" to ${currentNumber}...`);
+                            serverLog(`[CATALOG COMPLETED] Item "${currentItemKey}" had ${currentItemPhotoCount} photos (> ${CATALOG_THRESHOLD}). Sending separator "${SEPARATOR_TEXT}" to ${currentNumber}...`);
                             try {
-                                await sendGateway(cfg.apiUrl, 'send-text', { deviceId: cfg.deviceId, apiKey: cfg.apiKey, number: currentNumber, message: '!!!' });
-                                serverLog(`[SUCCESS] Separator "!!!" delivered to ${currentNumber} for item "${currentItemKey}".`);
+                                await sendGateway(cfg.apiUrl, 'send-text', { deviceId: cfg.deviceId, apiKey: cfg.apiKey, number: currentNumber, message: SEPARATOR_TEXT });
+                                serverLog(`[SUCCESS] Separator "${SEPARATOR_TEXT}" delivered to ${currentNumber} for item "${currentItemKey}".`);
                             } catch (e) {
-                                serverLog(`[ERROR] Separator "!!!" failed: ${e.message}`, 'error');
+                                serverLog(`[ERROR] Separator "${SEPARATOR_TEXT}" failed: ${e.message}`, 'error');
                             }
                             photoCounter = 0;
                             await sleep(2000);
@@ -520,10 +739,10 @@ async function processQueue() {
 
                 // Safety batch breaker (50 consecutive photos)
                 if (isPhoto && photoCounter >= PHOTO_BATCH_LIMIT) {
-                    serverLog(`[BATCH BREAK] ${PHOTO_BATCH_LIMIT} photos reached without item break. Sending "!!!"...`);
+                    serverLog(`[BATCH BREAK] ${PHOTO_BATCH_LIMIT} photos reached without item break. Sending "${SEPARATOR_TEXT}"...`);
                     try {
-                        await sendGateway(cfg.apiUrl, 'send-text', { deviceId: cfg.deviceId, apiKey: cfg.apiKey, number: currentNumber, message: '!!!' });
-                        serverLog('[SUCCESS] Safety separator "!!!" delivered.');
+                        await sendGateway(cfg.apiUrl, 'send-text', { deviceId: cfg.deviceId, apiKey: cfg.apiKey, number: currentNumber, message: SEPARATOR_TEXT });
+                        serverLog(`[SUCCESS] Safety separator "${SEPARATOR_TEXT}" delivered.`);
                     } catch (e) {
                         serverLog(`[ERROR] Break failed: ${e.message}`, 'error');
                     }
@@ -575,13 +794,37 @@ app.get('/api/stream', (req, res) => {
     connectedClients.push(res);
     req.on('close', () => { connectedClients = connectedClients.filter(c => c !== res); });
 });
-app.get('/api/status', (req, res) => res.json({ queueLength: imageQueue.length, isProcessing, isPaused }));
+app.get('/api/status', (req, res) => res.json({
+    queueLength: imageQueue.length,
+    stagedCount: getStagedCount(),
+    stagedRecipients: stagingBuffer.size,
+    isProcessing,
+    isPaused,
+}));
+app.post('/api/flush', (req, res) => {
+    const params = { ...req.query, ...req.body };
+    const rawNumber = params.number || params.mobile || params.phone || params.to || '';
+    if (String(rawNumber).trim()) {
+        const result = flushStagedBatch(String(rawNumber).trim());
+        return res.json({ success: true, flushed: result.flushed, results: [result] });
+    }
+    const { flushed, results } = flushAllStaged();
+    return res.json({ success: true, flushed, results });
+});
 app.get('/api/history', (req, res) => res.json(messageHistory));
 app.post('/api/control/:command', (req, res) => {
     const cmd = req.params.command;
     if (cmd === 'pause') isPaused = true;
     else if (cmd === 'resume') { isPaused = false; if (!isProcessing) processQueue(); }
-    else if (cmd === 'clear') imageQueue = [];
+    else if (cmd === 'clear') {
+        imageQueue = [];
+        for (const entry of stagingBuffer.values()) {
+            if (entry.timer) clearTimeout(entry.timer);
+        }
+        stagingBuffer.clear();
+        recentPhotoKeys.clear();
+        serverLog('[QUEUE CLEARED] Cleared pending queue and staging buffer.');
+    }
     else if (cmd === 'clear-history') { messageHistory = []; saveHistory(); }
     res.json({ success: true });
 });
@@ -601,6 +844,9 @@ const server = app.listen(PORT, () => {
 });
 
 function shutdown() {
+    for (const entry of stagingBuffer.values()) {
+        if (entry.timer) clearTimeout(entry.timer);
+    }
     saveHistory(true);
     server.close(() => process.exit(0));
 }
