@@ -9,7 +9,16 @@ const app = express();
 const PORT = Number(process.env.PORT) || 5556;
 app.use(express.json());
 
-// ── STANDALONE CONFIG (Env vars > request params > defaults) ──
+function extractHost(urlStr) {
+    try { return new URL(urlStr).host; }
+    catch { return String(urlStr || '').replace(/^https?:\/\//i, '').split('/')[0] || 'unknown'; }
+}
+
+// Runtime active default sender device override (in-memory)
+let activeDeviceId = null;
+const deviceStatusMap = new Map(); // deviceId -> { status: 'online'|'offline'|'unknown', lastSeen, lastError }
+
+// ── STANDALONE CONFIG (Env vars > active override > request params > defaults) ──
 function getConfig(params = {}) {
     const apiUrl = String(
         params.apiUrl || params.apiurl || params.api_url || params.targetBaseUrl ||
@@ -24,7 +33,7 @@ function getConfig(params = {}) {
     return {
         apiUrl: apiUrl.split('/api/messages')[0].replace(/\/+$/, '') + '/api/messages',
         apiKey: String(params.apiKey || params.apikey || params.api_key || process.env.WA_API_KEY || '').trim(),
-        deviceId: String(params.deviceId || params.deviceid || params.device_id || params.deviceID || process.env.WA_DEVICE_ID || '').trim(),
+        deviceId: String(params.deviceId || params.deviceid || params.device_id || params.deviceID || activeDeviceId || process.env.WA_DEVICE_ID || '').trim(),
         pdfBaseUrl: pdfBaseUrl.endsWith('/') ? pdfBaseUrl : `${pdfBaseUrl}/`,
         publicDir: path.normalize(params.publicPdfDir || process.env.PUBLIC_PDF_DIR || path.join(__dirname, 'temp-pdf-photo')),
     };
@@ -41,7 +50,7 @@ const BATCH_COLLECT_MS = Number(process.env.BATCH_COLLECT_MS) || 3500;
 const SEPARATOR_TEXT = String(process.env.SEPARATOR_TEXT || '!!!');
 const SEPARATE_ALL_MULTI = String(process.env.SEPARATE_ALL_MULTI ?? 'true').toLowerCase() !== 'false';
 const DEDUPE_TTL_MS = Number(process.env.DEDUPE_TTL_MS) || 20000;
-const FETCH_TIMEOUT_MS = 15000;
+const FETCH_TIMEOUT_MS = 60000;
 const DEFAULT_REVIEW = 'Dear Customer, thank you for your purchase! We value your feedback. Please take a moment to rate our service.';
 const RATE_MAP = { '1': 'A', '2': 'B', '3': 'C', '4': 'D', '5': 'E', '6': 'F', '7': 'G', '8': 'H', '9': 'I', '0': 'J' };
 
@@ -57,6 +66,83 @@ let lastSentNumber = null;
 let photoCounter = 0;
 let currentItemKey = null;
 let currentItemPhotoCount = 0;
+let batchSent = 0;
+let batchTotal = 0;
+const recentDurations = []; // rolling window of recent send durations (ms)
+
+function recordDuration(ms) {
+    if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return;
+    recentDurations.push(ms);
+    if (recentDurations.length > 20) recentDurations.shift();
+}
+
+function getAvgDurationMs() {
+    if (!recentDurations.length) return 0;
+    const sum = recentDurations.reduce((a, b) => a + b, 0);
+    return Math.round(sum / recentDurations.length);
+}
+
+function recordDeviceHealth(deviceId, ok, errorMsg = '') {
+    const id = String(deviceId || '').trim();
+    if (!id) return;
+    deviceStatusMap.set(id, {
+        status: ok ? 'online' : 'offline',
+        lastSeen: Date.now(),
+        lastError: ok ? '' : String(errorMsg || '').slice(0, 140),
+    });
+}
+
+function getKnownDevices() {
+    const set = new Set();
+    const envDev = String(process.env.WA_DEVICE_ID || '').trim();
+    if (envDev) set.add(envDev);
+    if (activeDeviceId) set.add(activeDeviceId);
+    const extra = String(process.env.WA_DEVICE_IDS || '').split(',').map(s => s.trim()).filter(Boolean);
+    extra.forEach(d => set.add(d));
+    for (const r of messageHistory) {
+        const f = String(r.from || '').trim();
+        if (f && f !== 'Unknown' && f !== 'Tally-ERP' && f !== 'configured-default' && /[\d@]/.test(f)) {
+            set.add(f);
+        }
+    }
+    for (const t of imageQueue) {
+        const d = String(t.deviceId || '').trim();
+        if (d) set.add(d);
+    }
+    const currentActive = activeDeviceId || envDev || '';
+    return Array.from(set).map(deviceId => {
+        const info = deviceStatusMap.get(deviceId);
+        return {
+            deviceId,
+            status: info ? info.status : 'unknown',
+            lastSeen: info ? info.lastSeen : null,
+            lastError: info ? info.lastError : '',
+            active: deviceId === currentActive,
+        };
+    });
+}
+
+function getOrderedQueueSnapshot() {
+    return imageQueue
+        .map((task, idx) => ({ task, idx, pri: getTaskPriority(task) }))
+        .sort((a, b) => (a.pri - b.pri) || (a.idx - b.idx))
+        .map(({ task, pri }, pos) => ({
+            id: task.id,
+            position: pos + 1,
+            priority: pri,
+            type: task.type || (pri === 1 ? 'pdf' : pri === 2 ? 'text' : 'file'),
+            isSeparator: task.type === 'separator',
+            number: task.number || '',
+            fileName: task.fileName || '',
+            message: task.type === 'separator' ? (task.message || SEPARATOR_TEXT) : (task.message || ''),
+            item: task.item || task.itemKey || '',
+            groupName: task.groupName || task.item || task.itemKey || '',
+            groupCount: task.groupCount || 0,
+            localPath: task.localPath || '',
+            fileUrl: task.fileUrl || task.url || '',
+            deviceId: task.deviceId || activeDeviceId || process.env.WA_DEVICE_ID || '',
+        }));
+}
 
 // ── CACHED FONT (Loaded once at startup/first stamp) ──
 let cachedFontPromise = null;
@@ -105,12 +191,20 @@ function saveHistory(sync = false) {
     }, 1500);
 }
 
-function updateHistory(id, status, errorMsg = '') {
+function updateHistory(id, status, errorMsg = '', extra = {}) {
     const record = messageHistory.find(r => r.id === id);
     if (record) {
         record.status = status;
         record.error = errorMsg;
         record.time = new Date().toLocaleString();
+        record.timestamp = Date.now();
+        if (extra && typeof extra === 'object') {
+            if (extra.durationMs !== undefined) record.durationMs = extra.durationMs;
+            if (extra.gatewayHost) record.gatewayHost = extra.gatewayHost;
+            if (extra.groupName) record.groupName = extra.groupName;
+            if (extra.groupCount !== undefined) record.groupCount = extra.groupCount;
+            if (extra.deviceId) record.from = extra.deviceId;
+        }
         saveHistory();
     }
 }
@@ -337,9 +431,11 @@ function stagePhotoTask(task, fromLabel) {
     messageHistory.unshift({
         id: historyId,
         time: new Date().toLocaleString(),
+        timestamp: Date.now(),
         to: fullTask.number,
         from: fullTask.deviceId || fromLabel || 'Unknown',
         file: fullTask.fileName || 'Photo',
+        item: fullTask.item || '',
         status: 'Queued',
         error: '',
         taskData: fullTask,
@@ -389,19 +485,19 @@ function flushStagedBatch(number) {
     }
 
     const multiGroups = [];
-    const singleGroups = [];
+    const smallGroups = [];
     for (const g of groupMap.values()) {
-        if (g.tasks.length > 1) multiGroups.push(g);
-        else singleGroups.push(g);
+        if (g.tasks.length >= CATALOG_THRESHOLD) multiGroups.push(g);
+        else smallGroups.push(g);
     }
 
-    // Multi-photo groups sorted largest-first (stable sort preserves arrival order for ties)
+    // Multi-image items (>= 4 photos) sorted largest-first (stable sort preserves arrival order for ties)
     multiGroups.sort((a, b) => b.tasks.length - a.tasks.length);
 
     const ordered = [];
     let separators = 0;
 
-    function pushSeparator(sample, itemKeyLabel) {
+    function pushSeparator(sample, itemKeyLabel, groupCount = 0) {
         // Prevent consecutive duplicate separators back-to-back
         if (ordered.length > 0 && ordered[ordered.length - 1].type === 'separator') {
             return;
@@ -416,6 +512,8 @@ function flushStagedBatch(number) {
             apiKey: sample.apiKey,
             apiUrl: sample.apiUrl,
             itemKey: itemKeyLabel,
+            groupName: itemKeyLabel,
+            groupCount,
             _staged: true,
             retryCount: 0,
             createdAt: Date.now(),
@@ -424,33 +522,39 @@ function flushStagedBatch(number) {
     }
 
     for (const g of multiGroups) {
-        const needsSep = SEPARATE_ALL_MULTI
-            ? g.tasks.length > 1
-            : g.tasks.length > CATALOG_THRESHOLD;
-        if (needsSep) {
-            pushSeparator(g.tasks[0], `before:${g.key}`);
-        }
+        const gCount = g.tasks.length;
         for (const t of g.tasks) {
-            ordered.push({ ...t, _staged: true });
+            ordered.push({ ...t, _staged: true, groupName: g.key, groupCount: gCount });
+            const rec = messageHistory.find(r => r.id === t.historyId);
+            if (rec) {
+                rec.groupName = g.key;
+                rec.groupCount = gCount;
+            }
         }
-        if (needsSep) {
-            pushSeparator(g.tasks[0], `after:${g.key}`);
-        }
+        pushSeparator(g.tasks[0], g.key, gCount);
     }
 
-    // All single-photo items grouped together at the end (no separator between them)
-    for (const g of singleGroups) {
+    // All small / single-image items (< 4 photos) grouped together at the end (no separator between them)
+    for (const g of smallGroups) {
+        const gCount = g.tasks.length;
         for (const t of g.tasks) {
-            ordered.push({ ...t, _staged: true });
+            ordered.push({ ...t, _staged: true, groupName: g.key, groupCount: gCount });
+            const rec = messageHistory.find(r => r.id === t.historyId);
+            if (rec && gCount > 1) {
+                rec.groupName = g.key;
+                rec.groupCount = gCount;
+            }
         }
     }
+    saveHistory();
 
     imageQueue.push(...ordered);
+    batchTotal += ordered.length;
     const seqSummary = ordered.map(t => (t.type === 'separator' ? SEPARATOR_TEXT : (t.fileName || getTaskItemKey(t))));
-    serverLog(`[STAGING FLUSH] ${key}: ${entry.tasks.length} photo(s) reshuffled → ${multiGroups.length} multi-group(s), ${singleGroups.length} single(s), ${separators} separator(s) ("${SEPARATOR_TEXT}") | Sequence: ${seqSummary.join(' → ')}`);
+    serverLog(`[STAGING FLUSH] ${key}: ${entry.tasks.length} photo(s) reshuffled → ${multiGroups.length} multi-group(s) (>=${CATALOG_THRESHOLD}), ${smallGroups.length} small/single(s) (<${CATALOG_THRESHOLD}), ${separators} separator(s) ("${SEPARATOR_TEXT}") | Sequence: ${seqSummary.join(' → ')}`);
 
     if (!isProcessing && !isPaused) processQueue();
-    return { number: key, flushed: entry.tasks.length, multiGroups: multiGroups.length, singleGroups: singleGroups.length, separators };
+    return { number: key, flushed: entry.tasks.length, multiGroups: multiGroups.length, singleGroups: smallGroups.length, separators };
 }
 
 function flushAllStaged() {
@@ -472,12 +576,15 @@ function enqueueTask(task, fromLabel) {
     const fullTask = { ...task, number, id: historyId, historyId, priority, retryCount: 0, createdAt: Date.now() };
 
     imageQueue.push(fullTask);
+    batchTotal += 1;
     messageHistory.unshift({
         id: historyId,
         time: new Date().toLocaleString(),
+        timestamp: Date.now(),
         to: fullTask.number,
         from: fullTask.deviceId || fromLabel || 'Unknown',
         file: fullTask.type === 'text' ? 'Text' : (fullTask.fileName || 'File'),
+        item: fullTask.item || '',
         status: 'Queued',
         error: '',
         taskData: fullTask,
@@ -649,6 +756,8 @@ async function processQueue() {
             }
 
             const cfg = getConfig(task);
+            const gatewayHost = extractHost(cfg.apiUrl);
+            const sendStartedAt = Date.now();
             try {
                 if (!cfg.apiKey || !cfg.deviceId) {
                     throw new Error('Missing apiKey or deviceId. Set WA_API_KEY and WA_DEVICE_ID in .env or pass in request.');
@@ -663,7 +772,11 @@ async function processQueue() {
                         number: currentNumber,
                         message: sepText,
                     });
-                    serverLog(`[SUCCESS] Separator "${sepText}" delivered to ${currentNumber}`);
+                    const sepDurationMs = Date.now() - sendStartedAt;
+                    recordDuration(sepDurationMs);
+                    recordDeviceHealth(cfg.deviceId, true);
+                    batchSent += 1;
+                    serverLog(`[SUCCESS] Separator "${sepText}" delivered to ${currentNumber} (${(sepDurationMs / 1000).toFixed(1)}s • ${gatewayHost})`);
                     photoCounter = 0;
                     currentItemKey = null;
                     currentItemPhotoCount = 0;
@@ -719,8 +832,19 @@ async function processQueue() {
                     photoCounter++;
                 }
 
-                serverLog(`[SUCCESS] Delivered ${label} to ${currentNumber}`);
-                updateHistory(task.historyId, 'Delivered');
+                const durationMs = Date.now() - sendStartedAt;
+                recordDuration(durationMs);
+                recordDeviceHealth(cfg.deviceId, true);
+                batchSent += 1;
+
+                serverLog(`[SUCCESS] Delivered ${label} to ${currentNumber} (${(durationMs / 1000).toFixed(1)}s • ${gatewayHost})`);
+                updateHistory(task.historyId, 'Delivered', '', {
+                    durationMs,
+                    gatewayHost,
+                    deviceId: cfg.deviceId,
+                    groupName: task.groupName,
+                    groupCount: task.groupCount,
+                });
 
                 // Catalog separator (> 4 photos) — only for non-staged (direct) photos;
                 // staged batches already have inline separator tasks inserted by flushStagedBatch().
@@ -763,13 +887,23 @@ async function processQueue() {
 
                 await sleep(pri <= 2 ? 600 : Math.random() * (MAX_DELAY - MIN_DELAY) + MIN_DELAY);
             } catch (err) {
-                serverLog(`[TASK ERROR] [${label}] ${currentNumber}: ${err.message}`, 'error');
+                const durationMs = Date.now() - sendStartedAt;
+                recordDeviceHealth(cfg.deviceId, false, err.message);
+                serverLog(`[TASK ERROR] [${label}] ${currentNumber}: ${err.message} (${(durationMs / 1000).toFixed(1)}s • ${gatewayHost})`, 'error');
                 if (task.retryCount < MAX_RETRIES) {
                     task.retryCount++;
                     imageQueue.push(task);
                     await sleep(ERROR_DELAY);
                 } else {
-                    updateHistory(task.historyId, 'Failed', err.message);
+                    recordDuration(durationMs);
+                    batchSent += 1;
+                    updateHistory(task.historyId, 'Failed', err.message, {
+                        durationMs,
+                        gatewayHost,
+                        deviceId: cfg.deviceId,
+                        groupName: task.groupName,
+                        groupCount: task.groupCount,
+                    });
                     if (isPhoto && !hasMoreForItem(currentNumber, currentItemKey)) {
                         currentItemKey = null;
                         currentItemPhotoCount = 0;
@@ -777,6 +911,8 @@ async function processQueue() {
                 }
             }
         }
+        batchSent = 0;
+        batchTotal = 0;
         serverLog('Queue empty.');
     } finally {
         isProcessing = false;
@@ -805,13 +941,107 @@ app.get('/api/stream', (req, res) => {
     connectedClients.push(res);
     req.on('close', () => { connectedClients = connectedClients.filter(c => c !== res); });
 });
-app.get('/api/status', (req, res) => res.json({
-    queueLength: imageQueue.length,
-    stagedCount: getStagedCount(),
-    stagedRecipients: stagingBuffer.size,
-    isProcessing,
-    isPaused,
-}));
+app.get('/api/status', (req, res) => {
+    const cfg = getConfig();
+    return res.json({
+        queueLength: imageQueue.length,
+        stagedCount: getStagedCount(),
+        stagedRecipients: stagingBuffer.size,
+        isProcessing,
+        isPaused,
+        batchSent,
+        batchTotal: Math.max(batchTotal, batchSent + imageQueue.length),
+        avgDurationMs: getAvgDurationMs(),
+        activeDeviceId: cfg.deviceId,
+        gatewayHost: extractHost(cfg.apiUrl),
+    });
+});
+app.get('/api/health', async (req, res) => {
+    const cfg = getConfig();
+    const gatewayHost = extractHost(cfg.apiUrl);
+    let gatewayOrigin = cfg.apiUrl;
+    try { gatewayOrigin = new URL(cfg.apiUrl).origin; } catch { }
+
+    let gatewayReachable = false;
+    let gatewayLatencyMs = null;
+    const t0 = Date.now();
+    try {
+        await fetch(gatewayOrigin, { method: 'HEAD', signal: AbortSignal.timeout(4000) });
+        gatewayReachable = true;
+        gatewayLatencyMs = Date.now() - t0;
+    } catch {
+        try {
+            await fetch(gatewayOrigin, { method: 'GET', signal: AbortSignal.timeout(4000) });
+            gatewayReachable = true;
+            gatewayLatencyMs = Date.now() - t0;
+        } catch {
+            gatewayReachable = false;
+            gatewayLatencyMs = null;
+        }
+    }
+
+    return res.json({
+        status: 'ok',
+        gatewayHost,
+        gatewayReachable,
+        gatewayLatencyMs,
+        activeDeviceId: cfg.deviceId,
+        devices: getKnownDevices(),
+    });
+});
+app.post('/api/devices/active', (req, res) => {
+    const deviceId = String((req.body && req.body.deviceId) || req.query.deviceId || '').trim();
+    if (!deviceId) return res.status(400).json({ success: false, error: 'Missing deviceId' });
+    activeDeviceId = deviceId;
+    serverLog(`[DEVICE SWITCH] Active default sender set to ${deviceId}`);
+    return res.json({ success: true, activeDeviceId, devices: getKnownDevices() });
+});
+app.get('/api/queue', (req, res) => res.json(getOrderedQueueSnapshot()));
+app.delete('/api/queue/:id', (req, res) => {
+    const id = req.params.id;
+    const idx = imageQueue.findIndex(t => t.id === id || t.historyId === id);
+    if (idx === -1) return res.status(404).json({ success: false, error: 'Item not found in queue' });
+    const [removed] = imageQueue.splice(idx, 1);
+    if (removed.historyId) updateHistory(removed.historyId, 'Cancelled', 'Cancelled by operator');
+    serverLog(`[QUEUE CANCEL] Removed ${removed.fileName || removed.type || id} for ${removed.number || 'unknown'}`);
+    return res.json({ success: true, id: removed.id, queueLength: imageQueue.length });
+});
+app.get('/api/preview', async (req, res) => {
+    const rawPath = String(req.query.path || '').trim();
+    if (!rawPath) return res.status(400).send('Missing path');
+
+    const resolved = path.resolve(path.normalize(rawPath));
+    const ext = path.extname(resolved).toLowerCase();
+    const mimeMap = { '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp' };
+    if (!mimeMap[ext]) return res.status(403).send('Unsupported file type');
+
+    const cfg = getConfig();
+    const allowedDirs = [
+        path.resolve(cfg.publicDir),
+        path.resolve(path.join(__dirname, 'temp-pdf-photo')),
+    ];
+    const inAllowedDir = allowedDirs.some(dir => {
+        const lowerRes = resolved.toLowerCase();
+        const lowerDir = dir.toLowerCase().endsWith(path.sep) ? dir.toLowerCase() : dir.toLowerCase() + path.sep;
+        return lowerRes.startsWith(lowerDir);
+    });
+    const matchesKnownTask =
+        imageQueue.some(t => t.localPath && path.resolve(path.normalize(t.localPath)).toLowerCase() === resolved.toLowerCase()) ||
+        messageHistory.some(r => r.taskData && r.taskData.localPath && path.resolve(path.normalize(r.taskData.localPath)).toLowerCase() === resolved.toLowerCase());
+
+    if (!inAllowedDir && !matchesKnownTask) {
+        return res.status(403).send('Preview access denied');
+    }
+
+    try {
+        await fsp.access(resolved, fs.constants.R_OK);
+        res.setHeader('Content-Type', mimeMap[ext]);
+        res.setHeader('Cache-Control', 'private, max-age=60');
+        return fs.createReadStream(resolved).pipe(res);
+    } catch {
+        return res.status(404).send('Image not found');
+    }
+});
 app.post('/api/flush', (req, res) => {
     const params = { ...req.query, ...req.body };
     const rawNumber = params.number || params.mobile || params.phone || params.to || '';
@@ -829,6 +1059,8 @@ app.post('/api/control/:command', (req, res) => {
     else if (cmd === 'resume') { isPaused = false; if (!isProcessing) processQueue(); }
     else if (cmd === 'clear') {
         imageQueue = [];
+        batchSent = 0;
+        batchTotal = 0;
         for (const entry of stagingBuffer.values()) {
             if (entry.timer) clearTimeout(entry.timer);
         }
@@ -843,6 +1075,7 @@ app.post('/api/retry/:id', (req, res) => {
     const record = messageHistory.find(r => r.id === req.params.id);
     if (record && record.taskData) {
         imageQueue.push({ ...record.taskData, retryCount: 0 });
+        batchTotal += 1;
         updateHistory(record.id, 'Queued');
         if (!isProcessing && !isPaused) processQueue();
     }
