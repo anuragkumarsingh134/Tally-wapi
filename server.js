@@ -401,30 +401,40 @@ function flushStagedBatch(number) {
     const ordered = [];
     let separators = 0;
 
-    for (const g of multiGroups) {
-        for (const t of g.tasks) {
-            ordered.push({ ...t, _staged: true });
+    function pushSeparator(sample, itemKeyLabel) {
+        // Prevent consecutive duplicate separators back-to-back
+        if (ordered.length > 0 && ordered[ordered.length - 1].type === 'separator') {
+            return;
         }
+        ordered.push({
+            id: `sep_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+            type: 'separator',
+            priority: 3, // Stay strictly in-line with photo groups (never jump with P2 text)
+            number: key,
+            message: SEPARATOR_TEXT,
+            deviceId: sample.deviceId,
+            apiKey: sample.apiKey,
+            apiUrl: sample.apiUrl,
+            itemKey: itemKeyLabel,
+            _staged: true,
+            retryCount: 0,
+            createdAt: Date.now(),
+        });
+        separators++;
+    }
+
+    for (const g of multiGroups) {
         const needsSep = SEPARATE_ALL_MULTI
             ? g.tasks.length > 1
             : g.tasks.length > CATALOG_THRESHOLD;
         if (needsSep) {
-            const sample = g.tasks[0];
-            ordered.push({
-                id: `sep_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
-                type: 'separator',
-                priority: 3, // Stay strictly in-line with photo groups (never jump with P2 text)
-                number: key,
-                message: SEPARATOR_TEXT,
-                deviceId: sample.deviceId,
-                apiKey: sample.apiKey,
-                apiUrl: sample.apiUrl,
-                itemKey: g.key,
-                _staged: true,
-                retryCount: 0,
-                createdAt: Date.now(),
-            });
-            separators++;
+            pushSeparator(g.tasks[0], `before:${g.key}`);
+        }
+        for (const t of g.tasks) {
+            ordered.push({ ...t, _staged: true });
+        }
+        if (needsSep) {
+            pushSeparator(g.tasks[0], `after:${g.key}`);
         }
     }
 
@@ -436,7 +446,8 @@ function flushStagedBatch(number) {
     }
 
     imageQueue.push(...ordered);
-    serverLog(`[STAGING FLUSH] ${key}: ${entry.tasks.length} photo(s) reshuffled → ${multiGroups.length} multi-group(s), ${singleGroups.length} single(s), ${separators} separator(s) ("${SEPARATOR_TEXT}")`);
+    const seqSummary = ordered.map(t => (t.type === 'separator' ? SEPARATOR_TEXT : (t.fileName || getTaskItemKey(t))));
+    serverLog(`[STAGING FLUSH] ${key}: ${entry.tasks.length} photo(s) reshuffled → ${multiGroups.length} multi-group(s), ${singleGroups.length} single(s), ${separators} separator(s) ("${SEPARATOR_TEXT}") | Sequence: ${seqSummary.join(' → ')}`);
 
     if (!isProcessing && !isPaused) processQueue();
     return { number: key, flushed: entry.tasks.length, multiGroups: multiGroups.length, singleGroups: singleGroups.length, separators };
