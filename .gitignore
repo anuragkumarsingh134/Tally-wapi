@@ -8,6 +8,7 @@ node_modules/
 
 # Runtime data & generated files
 whatsapp_history.json
+whatsapp_stats.json
 temp-pdf-photo/
 *.log
 

@@ -164,8 +164,10 @@ function serverLog(message, type = 'info') {
     });
 }
 
-// ── DEBOUNCED ASYNC HISTORY ──
+// ── DEBOUNCED ASYNC HISTORY & LIFETIME STATS ──
 const historyFilePath = path.join(__dirname, 'whatsapp_history.json');
+const statsFilePath = path.join(__dirname, 'whatsapp_stats.json');
+const MAX_HISTORY_RECORDS = Number(process.env.MAX_HISTORY_RECORDS) || 500;
 let messageHistory = [];
 let historyTimer = null;
 
@@ -173,18 +175,42 @@ if (fs.existsSync(historyFilePath)) {
     try { messageHistory = JSON.parse(fs.readFileSync(historyFilePath, 'utf8')); } catch { }
 }
 
+let lifetimeStats = { totalDelivered: 0, totalFailed: 0, totalCancelled: 0 };
+if (fs.existsSync(statsFilePath)) {
+    try {
+        const parsed = JSON.parse(fs.readFileSync(statsFilePath, 'utf8'));
+        lifetimeStats = {
+            totalDelivered: Number(parsed.totalDelivered) || 0,
+            totalFailed: Number(parsed.totalFailed) || 0,
+            totalCancelled: Number(parsed.totalCancelled) || 0,
+        };
+    } catch { }
+} else {
+    // Seed from existing history on first run
+    for (const r of messageHistory) {
+        if (r.status === 'Delivered') lifetimeStats.totalDelivered++;
+        else if (r.status === 'Failed') lifetimeStats.totalFailed++;
+        else if (r.status === 'Cancelled') lifetimeStats.totalCancelled++;
+    }
+    try { fs.writeFileSync(statsFilePath, JSON.stringify(lifetimeStats, null, 2)); } catch { }
+}
+
 function saveHistory(sync = false) {
-    if (messageHistory.length > 500) messageHistory = messageHistory.slice(0, 500);
+    if (messageHistory.length > MAX_HISTORY_RECORDS) messageHistory = messageHistory.slice(0, MAX_HISTORY_RECORDS);
     if (sync) {
         if (historyTimer) clearTimeout(historyTimer);
         fs.writeFileSync(historyFilePath, JSON.stringify(messageHistory, null, 2));
+        fs.writeFileSync(statsFilePath, JSON.stringify(lifetimeStats, null, 2));
         return;
     }
     if (historyTimer) return;
     historyTimer = setTimeout(async () => {
         historyTimer = null;
         try {
-            await fsp.writeFile(historyFilePath, JSON.stringify(messageHistory, null, 2));
+            await Promise.all([
+                fsp.writeFile(historyFilePath, JSON.stringify(messageHistory, null, 2)),
+                fsp.writeFile(statsFilePath, JSON.stringify(lifetimeStats, null, 2)),
+            ]);
         } catch (e) {
             serverLog(`[HISTORY SAVE ERROR] ${e.message}`, 'error');
         }
@@ -194,6 +220,15 @@ function saveHistory(sync = false) {
 function updateHistory(id, status, errorMsg = '', extra = {}) {
     const record = messageHistory.find(r => r.id === id);
     if (record) {
+        const prevStatus = record.status;
+        if (status !== prevStatus) {
+            if (prevStatus === 'Failed' && status === 'Queued') {
+                lifetimeStats.totalFailed = Math.max(0, lifetimeStats.totalFailed - 1);
+            }
+            if (status === 'Delivered') lifetimeStats.totalDelivered++;
+            else if (status === 'Failed') lifetimeStats.totalFailed++;
+            else if (status === 'Cancelled') lifetimeStats.totalCancelled++;
+        }
         record.status = status;
         record.error = errorMsg;
         record.time = new Date().toLocaleString();
@@ -954,6 +989,9 @@ app.get('/api/status', (req, res) => {
         avgDurationMs: getAvgDurationMs(),
         activeDeviceId: cfg.deviceId,
         gatewayHost: extractHost(cfg.apiUrl),
+        totalDelivered: lifetimeStats.totalDelivered,
+        totalFailed: lifetimeStats.totalFailed,
+        totalCancelled: lifetimeStats.totalCancelled,
     });
 });
 app.get('/api/health', async (req, res) => {
@@ -1068,7 +1106,11 @@ app.post('/api/control/:command', (req, res) => {
         recentPhotoKeys.clear();
         serverLog('[QUEUE CLEARED] Cleared pending queue and staging buffer.');
     }
-    else if (cmd === 'clear-history') { messageHistory = []; saveHistory(); }
+    else if (cmd === 'clear-history') {
+        messageHistory = [];
+        lifetimeStats = { totalDelivered: 0, totalFailed: 0, totalCancelled: 0 };
+        saveHistory();
+    }
     res.json({ success: true });
 });
 app.post('/api/retry/:id', (req, res) => {

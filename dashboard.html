@@ -1593,7 +1593,7 @@
                     <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color: var(--text-muted);"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
                 </div>
                 <div id="kpiDelivered" class="kpi-value" style="color: var(--emerald);">0</div>
-                <div class="kpi-foot">Click to view delivered</div>
+                <div class="kpi-foot">All-time delivered • Click to view</div>
             </div>
 
             <div id="kpiFailedCard" class="kpi-card clickable" role="button" tabindex="0" title="Click to filter failed deliveries">
@@ -2318,23 +2318,36 @@
             }
 
             function renderKPIs() {
-                let delivered = 0;
-                let failed = 0;
+                let histDelivered = 0;
+                let histFailed = 0;
                 for (const r of state.history) {
-                    if (r.status === 'Delivered') delivered++;
-                    else if (r.status === 'Failed') failed++;
+                    if (r.status === 'Delivered') histDelivered++;
+                    else if (r.status === 'Failed') histFailed++;
                 }
 
-                el.kpiDelivered.textContent = String(delivered);
-                el.kpiFailed.textContent = String(failed);
+                const delivered = typeof state.status.totalDelivered === 'number'
+                    ? state.status.totalDelivered
+                    : histDelivered;
+                const failed = typeof state.status.totalFailed === 'number'
+                    ? state.status.totalFailed
+                    : histFailed;
+
+                el.kpiDelivered.textContent = delivered.toLocaleString();
+                el.kpiFailed.textContent = failed.toLocaleString();
                 updateTabCounts();
 
-                if (failed > 0) {
+                if (histFailed > 0) {
                     el.kpiFailed.style.color = 'var(--rose)';
                     el.kpiFailedCard.classList.add('alert');
                     el.kpiFailedSub.textContent = 'Click to view & retry';
                     el.btnRetryAll.disabled = state.isRetryingAll;
-                    el.retryAllLabel.textContent = state.isRetryingAll ? 'Retrying…' : `Retry All (${failed})`;
+                    el.retryAllLabel.textContent = state.isRetryingAll ? 'Retrying…' : `Retry All (${histFailed})`;
+                } else if (failed > 0) {
+                    el.kpiFailed.style.color = 'var(--rose)';
+                    el.kpiFailedCard.classList.add('alert');
+                    el.kpiFailedSub.textContent = 'All-time failed count';
+                    el.btnRetryAll.disabled = true;
+                    el.retryAllLabel.textContent = 'Retry All Failed';
                 } else {
                     el.kpiFailed.style.color = 'var(--text)';
                     el.kpiFailedCard.classList.remove('alert');
@@ -2771,6 +2784,7 @@
                     const data = await res.json();
                     state.status = data;
                     renderStatus();
+                    renderKPIs();
                 } catch {
                     // SSE indicator handles disconnect state
                 }
