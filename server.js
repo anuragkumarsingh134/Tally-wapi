@@ -966,6 +966,24 @@ app.all('/queue-text', (req, res) => handleQueueMessage(req, res, 'text'));
 app.all(['/api/messages/send-file', '/api/send-file', '/send-file', '/api/send-pdf-review', '/send-pdf'], handleSendFile);
 app.all(['/api/messages/send-text', '/api/send-text', '/send-text'], handleSendText);
 
+// ── PIN CODE PROXY ──
+app.get(['/pincode/:pin', '/api/pincode/:pin', '/:pin(\\d{6})'], async (req, res) => {
+    const pin = String(req.params.pin || '').trim();
+    if (!/^\d{6}$/.test(pin)) {
+        return res.status(400).json({ Status: 'Error', Message: 'Invalid PIN', PostOffice: [] });
+    }
+    try {
+        const r = await fetch(`https://api.postalpincode.in/pincode/${pin}`, {
+            signal: AbortSignal.timeout(10000),
+        });
+        const data = await r.json();
+        return res.json(Array.isArray(data) ? data[0] : data);
+    } catch (e) {
+        serverLog(`[PINCODE ERROR] ${pin}: ${e.message}`, 'error');
+        return res.status(502).json({ Status: 'Error', Message: e.message, PostOffice: [] });
+    }
+});
+
 // ── DASHBOARD & API ──
 app.get(['/', '/dashboard'], (req, res) => res.sendFile(path.join(__dirname, 'dashboard.html')));
 app.get('/api/stream', (req, res) => {
